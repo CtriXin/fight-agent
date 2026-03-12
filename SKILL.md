@@ -19,6 +19,8 @@ fight-agent/scripts/fight.sh <PACK_ID> \
 
 # Options
 --reviewer <name>     # Force reviewer (codex / claude)
+--refresh-preflight   # Ignore cached adapter detection for this run
+--preflight-ttl-seconds <n>  # Adapter cache TTL override
 --no-first-review     # Skip review.md input
 --dry-run             # Generate packet only, skip invocation
 ```
@@ -34,7 +36,7 @@ fight-agent/scripts/fight.sh <PACK_ID> \
 Interactive mode auto-detects:
 1. Current pack from STATUS.md / manifest.json
 2. Collects plan + execution + review context
-3. Preflight checks available CLIs
+3. Preflight checks available adapters and local auth state
 4. External CLI available → delegates review
 5. No CLI → spawns subagent for review
 6. Displays verdict to user
@@ -45,13 +47,25 @@ Interactive mode auto-detects:
 
 ## Adapter Mechanism
 
-fight-agent invokes external CLIs through `invoke_adapter.sh`. Adapter availability is cached in `.ai/cache/preflight/adapters.json` (auto-generated on first run).
+fight-agent invokes external CLIs through `invoke_adapter.sh`. Adapter availability is cached in `.ai/cache/preflight/adapters.json` and produced by `scripts/preflight.sh`.
 
 Supported adapters:
 - `codex` — `codex exec --full-auto --`
 - `claude` — `claude -p --dangerously-skip-permissions`
 
 Priority: `--reviewer` flag > `A2A_REVIEWER` env > adapters.json recommendation
+
+Stable consumer fields:
+- `adapters.<name>.available`
+- `adapters.<name>.invoke`
+- `recommended_reviewer`
+
+Additive fields:
+- `installed`
+- `version`
+- `authenticated`
+- `can_review`
+- `cross_model`
 
 ## Verdict Semantics
 

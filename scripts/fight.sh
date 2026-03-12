@@ -7,12 +7,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-# Project root: auto-detect git root, fallback to 3 levels up from skill location
-PROJECT_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || cd "$SKILL_DIR/../../.." && pwd)"
-
-REVIEW_DIR="$PROJECT_ROOT/.ai/cache/review"
-ADAPTERS_CACHE="$PROJECT_ROOT/.ai/cache/preflight/adapters.json"
 TEMPLATE_FILE="$SKILL_DIR/templates/fight_packet.md"
 
 # --- Args ---
@@ -24,6 +18,9 @@ DIFF_STAT_TEXT=""
 REVIEWER=""
 NO_FIRST_REVIEW="false"
 DRY_RUN="false"
+PREFLIGHT_REFRESH="false"
+PREFLIGHT_TTL_SECONDS="${FIGHT_PREFLIGHT_TTL_SECONDS:-900}"
+PROJECT_ROOT_OVERRIDE=""
 
 usage() {
   cat <<'EOF'
@@ -35,6 +32,9 @@ Options:
   --review <file>         review.md file path (optional)
   --diff-stat <text>      diff stat text (optional, auto-generated)
   --reviewer <name>       Force reviewer (codex / claude)
+  --project-root <dir>    Project root for cache/review output (default: current repo or cwd)
+  --refresh-preflight     Ignore cached adapter detection for this run
+  --preflight-ttl-seconds <n>  Adapter cache TTL in seconds (default: 900)
   --no-first-review       Skip first review
   --dry-run               Generate packet only, skip invocation
   -h, --help              Show help
@@ -53,6 +53,9 @@ parse_args() {
       --review)     REVIEW_FILE="$2"; shift 2 ;;
       --diff-stat)  DIFF_STAT_TEXT="$2"; shift 2 ;;
       --reviewer)   REVIEWER="$2"; shift 2 ;;
+      --project-root) PROJECT_ROOT_OVERRIDE="$2"; shift 2 ;;
+      --refresh-preflight) PREFLIGHT_REFRESH="true"; shift ;;
+      --preflight-ttl-seconds) PREFLIGHT_TTL_SECONDS="$2"; shift 2 ;;
       --no-first-review) NO_FIRST_REVIEW="true"; shift ;;
       --dry-run)    DRY_RUN="true"; shift ;;
       -h|--help)    usage; exit 0 ;;
@@ -69,35 +72,46 @@ parse_args() {
   if [[ -z "$PACK_ID" ]]; then
     usage >&2; exit 1
   fi
+
+  [[ "$PREFLIGHT_TTL_SECONDS" =~ ^[0-9]+$ ]] || {
+    echo "ERROR: --preflight-ttl-seconds expects a non-negative integer" >&2
+    exit 1
+  }
 }
 
-# --- Adapter cache ---
-ensure_adapters_cache() {
-  [[ -f "$ADAPTERS_CACHE" ]] && return
+resolve_project_root() {
+  if [[ -n "$PROJECT_ROOT_OVERRIDE" ]]; then
+    PROJECT_ROOT="$(cd "$PROJECT_ROOT_OVERRIDE" && pwd)"
+  else
+    PROJECT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+  fi
 
-  mkdir -p "$(dirname "$ADAPTERS_CACHE")"
-  local codex_ok=false claude_ok=false
+  REVIEW_DIR="$PROJECT_ROOT/.ai/cache/review"
+  ADAPTERS_CACHE="$PROJECT_ROOT/.ai/cache/preflight/adapters.json"
+}
 
-  command -v codex >/dev/null 2>&1 && codex_ok=true
-  command -v claude >/dev/null 2>&1 && claude_ok=true
+# --- Preflight ---
+run_preflight() {
+  local preflight_script="$SCRIPT_DIR/preflight.sh"
+  local args=(
+    --project-root "$PROJECT_ROOT"
+    --ttl-seconds "$PREFLIGHT_TTL_SECONDS"
+    --json
+  )
 
-  local recommended="none"
-  [[ "$codex_ok" == true ]] && recommended="codex"
-  [[ "$recommended" == "none" && "$claude_ok" == true ]] && recommended="claude"
+  [[ "$PREFLIGHT_REFRESH" == "true" ]] && args+=(--refresh)
 
-  jq -n \
-    --arg ts "$(now_utc)" \
-    --argjson codex "$codex_ok" \
-    --argjson claude "$claude_ok" \
-    --arg rec "$recommended" \
-    '{checked_at:$ts,
-      adapters:{
-        codex:{available:$codex,invoke:"codex exec --full-auto --"},
-        claude:{available:$claude,invoke:"claude -p --dangerously-skip-permissions"}
-      },
-      recommended_reviewer:$rec}' > "$ADAPTERS_CACHE"
+  if [[ ! -x "$preflight_script" ]]; then
+    echo "ERROR: preflight script not found or not executable: $preflight_script" >&2
+    exit 1
+  fi
 
-  echo "==> Adapters cache generated: $ADAPTERS_CACHE"
+  "$preflight_script" "${args[@]}" >/dev/null
+
+  if [[ ! -f "$ADAPTERS_CACHE" ]]; then
+    echo "ERROR: preflight did not produce adapters cache: $ADAPTERS_CACHE" >&2
+    exit 1
+  fi
 }
 
 # --- Select reviewer ---
@@ -301,12 +315,13 @@ validate_verdict() {
 # ===== Main =====
 
 parse_args "$@"
+resolve_project_root
 
 PACKET_FILE="$REVIEW_DIR/${PACK_ID}-a2a_packet.md"
 VERDICT_FILE="$REVIEW_DIR/${PACK_ID}-a2a_verdict.json"
 
 # 1. Ensure adapters cache
-ensure_adapters_cache
+run_preflight
 
 # 2. Generate fight packet
 generate_packet
@@ -317,7 +332,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   echo ""
   echo "Dry run only. Packet at: $PACKET_FILE"
   echo "To run manually:"
-  echo "  $SCRIPT_DIR/fight.sh $PACK_ID $(printf '%s ' "${@}" | sed 's/--dry-run//')"
+  echo "  $SCRIPT_DIR/fight.sh $(printf '%s ' "${@}" | sed 's/--dry-run//')"
   exit 0
 fi
 
